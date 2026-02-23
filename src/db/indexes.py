@@ -55,7 +55,7 @@ def ensure_indexes(db) -> None:
 def ensure_indexes_on_startup() -> None:
     db = get_db_optional()
     if db is None:
-        print("[WARN] MONGO_URI not set; skipping index initialization")
+        print("MONGO_URI not set, skipping index init")
         return
     ensure_indexes(db)
 
