@@ -7,17 +7,19 @@
 from __future__ import annotations
 
 import asyncio
-import os
 
 from dotenv import load_dotenv
 
 import discord
 from discord.ext import commands
 
+from src.config import settings
+from src.db.indexes import ensure_indexes_on_startup
+
 
 load_dotenv()
 
-TOKEN = os.getenv("DISCORD_TOKEN")
+TOKEN = settings.discord_token()
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -34,6 +36,12 @@ async def on_ready() -> None:
 async def setup_bot() -> None:
     if not TOKEN:
         raise RuntimeError("DISCORD_TOKEN not set in environment variables")
+
+    if settings.app_env() == "development":
+        try:
+            ensure_indexes_on_startup()
+        except Exception as exc:
+            print(f"Index init failed: {exc}")
     await bot.start(TOKEN)
 
 
@@ -42,4 +50,3 @@ if __name__ == "__main__":
         asyncio.run(setup_bot())
     except KeyboardInterrupt:
         print("\nSocialCreditBot shutting down")
-
