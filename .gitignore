@@ -1,0 +1,28 @@
+# python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# virtual environments
+.venv/
+env/
+venv/
+
+# VScode Settings
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# credentials
+.env
+.env.*
+!.env.*.example
+
+# test & coverage
+.pytest_cache/
+.coverage
+
