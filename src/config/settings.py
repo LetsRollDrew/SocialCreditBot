@@ -18,6 +18,13 @@ def _getenv_str(key: str) -> str | None:
     return value or None
 
 
+def _require_env(key: str) -> str:
+    value = _getenv_str(key)
+    if value is None:
+        raise RuntimeError(f"{key} is not set in environment variables")
+    return value
+
+
 def _getenv_int(key: str, default: int) -> int:
     raw = _getenv_str(key)
     if raw is None:
@@ -42,7 +49,7 @@ def _getenv_int_set(key: str) -> set[int]:
 
 @lru_cache(maxsize=1)
 def app_env() -> str:
-    return _getenv_str("APP_ENV")
+    return _require_env("APP_ENV").lower()
 
 @lru_cache(maxsize=1)
 def discord_token() -> str | None:
@@ -56,12 +63,12 @@ def mongo_uri() -> str | None:
 
 @lru_cache(maxsize=1)
 def database_name() -> str:
-    return _getenv_str("DATABASE_NAME")
+    return _require_env("DATABASE_NAME")
 
 
 @lru_cache(maxsize=1)
 def reset_tz() -> str:
-    return _getenv_str("RESET_TZ")
+    return _require_env("RESET_TZ")
 
 
 @lru_cache(maxsize=1)
@@ -91,4 +98,3 @@ def dev_guild_id() -> int | None:
 @lru_cache(maxsize=1)
 def manager_role_ids() -> set[int]:
     return _getenv_int_set("MANAGER_ROLE_IDS")
-
