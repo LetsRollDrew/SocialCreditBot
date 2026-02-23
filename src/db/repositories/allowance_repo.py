@@ -1,8 +1,8 @@
-###########################################################
+############################################################
 # File: allowance_repo.py
 #
-# Description: Data-access helpers for the credit_daily_allowance collection.
-###########################################################
+# Description: helpers for credit_daily_allowance collection
+############################################################
 
 from __future__ import annotations
 
