@@ -97,8 +97,46 @@ def list_transactions_for_target(
     return list(cursor)
 
 
+def aggregate_target_deltas_since(
+    *,
+    guild_id: int,
+    since: datetime,
+    limit: int = 10,
+    db=None,
+) -> list[dict[str, Any]]:
+    col = get_collection(db)
+    pipeline = [
+        {
+            "$match": {
+                "guild_id": int(guild_id),
+                "created_at": {"$gte": since},
+            }
+        },
+        {
+            "$project": {
+                "to_user_id": 1,
+                "delta": {
+                    "$cond": [
+                        {"$eq": ["$direction", "give"]},
+                        "$amount",
+                        {"$multiply": ["$amount", -1]},
+                    ]
+                },
+            }
+        },
+        {
+            "$group": {
+                "_id": "$to_user_id",
+                "delta_score": {"$sum": "$delta"},
+            }
+        },
+        {"$sort": {"delta_score": -1, "_id": 1}},
+        {"$limit": max(1, int(limit))},
+    ]
+    return list(col.aggregate(pipeline))
+
+
 def delete_transaction(*, transaction_id: Any, db=None) -> int:
     col = get_collection(db)
     result = col.delete_one({"_id": transaction_id})
     return int(result.deleted_count)
-
