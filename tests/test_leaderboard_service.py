@@ -7,6 +7,7 @@ import pytest
 from src.services.leaderboard_service import (
     get_active_leaderboard,
     get_all_time_leaderboard,
+    get_season_leaderboard,
 )
 
 
@@ -34,6 +35,28 @@ class FakeTransactionsRepo:
         db=None,
     ):
         self.calls.append(("aggregate_target_deltas_since", guild_id, since, limit))
+        return list(self.rows)
+
+
+class FakeSeasonSnapshotsRepo:
+    def __init__(self, rows: list[dict], latest_season_id: str | None = None):
+        self.rows = rows
+        self.latest_season_id_value = latest_season_id
+        self.calls: list[tuple] = []
+
+    def latest_snapshot_season_id(self, *, guild_id: int, db=None) -> str | None:
+        self.calls.append(("latest_snapshot_season_id", guild_id))
+        return self.latest_season_id_value
+
+    def top_snapshots(
+        self,
+        *,
+        guild_id: int,
+        season_id: str,
+        limit: int = 10,
+        db=None,
+    ):
+        self.calls.append(("top_snapshots", guild_id, season_id, limit))
         return list(self.rows)
 
 
@@ -92,3 +115,38 @@ def test_get_active_leaderboard_rejects_non_positive_days():
             days=0,
             transactions_repo_module=repo,
         )
+
+
+def test_get_season_leaderboard_uses_latest_finalized_season_by_default():
+    repo = FakeSeasonSnapshotsRepo(
+        [
+            {"user_id": 22, "delta_score": 12},
+            {"user_id": 33, "delta_score": 5},
+        ],
+        latest_season_id="season-beta",
+    )
+
+    result = get_season_leaderboard(
+        guild_id=123,
+        season_snapshots_repo_module=repo,
+    )
+
+    assert result.season_id == "season-beta"
+    assert [(entry.user_id, entry.score) for entry in result.entries] == [(22, 12), (33, 5)]
+    assert repo.calls == [
+        ("latest_snapshot_season_id", 123),
+        ("top_snapshots", 123, "season-beta", 10),
+    ]
+
+
+def test_get_season_leaderboard_returns_empty_when_no_finalized_season_exists():
+    repo = FakeSeasonSnapshotsRepo([], latest_season_id=None)
+
+    result = get_season_leaderboard(
+        guild_id=123,
+        season_snapshots_repo_module=repo,
+    )
+
+    assert result.season_id is None
+    assert result.entries == []
+    assert repo.calls == [("latest_snapshot_season_id", 123)]

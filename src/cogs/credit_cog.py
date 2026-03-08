@@ -22,9 +22,12 @@ from src.services import (
     CreditServiceError,
     InsufficientAllowanceError,
     LeaderboardEntry,
+    SeasonLeaderboardResult,
     apply_credit_action,
+    finalize_current_season,
     get_active_leaderboard,
     get_all_time_leaderboard,
+    get_season_leaderboard,
 )
 from src.utils.safe_send import safe_send
 
@@ -46,6 +49,7 @@ def _int_or_default(value, default: int = 0) -> int:
 LEADERBOARD_SCOPE_CHOICES = [
     app_commands.Choice(name="all-time", value="all-time"),
     app_commands.Choice(name="active", value="active"),
+    app_commands.Choice(name="season", value="season"),
 ]
 
 
@@ -53,6 +57,12 @@ class CreditCog(commands.Cog):
     credit = app_commands.Group(
         name="credit",
         description="Award, revoke, and check social credit.",
+        guild_only=True,
+    )
+    season = app_commands.Group(
+        name="season",
+        description="Manage social credit seasons.",
+        parent=credit,
         guild_only=True,
     )
 
@@ -161,10 +171,17 @@ class CreditCog(commands.Cog):
         scope: str,
         entries: list[LeaderboardEntry],
         days: int | None = None,
+        season_id: str | None = None,
     ) -> discord.Embed:
         if scope == "active":
             title = "Social Credit Leaderboard: Active"
             description = f"Top 10 net score change over the last {days} day(s)."
+        elif scope == "season":
+            title = "Social Credit Leaderboard: Season"
+            if season_id is None:
+                description = "No season snapshots are available yet."
+            else:
+                description = f"Top 10 members from season snapshot `{season_id}`."
         else:
             title = "Social Credit Leaderboard: All-Time"
             description = "Top 10 members by current social credit score."
@@ -193,7 +210,7 @@ class CreditCog(commands.Cog):
             )
             score_text = (
                 f"{entry.score:+d} credit"
-                if scope == "active"
+                if scope in {"active", "season"}
                 else f"{entry.score} credit"
             )
             lines.append(f"**#{rank}** {name} - {score_text}")
@@ -404,6 +421,7 @@ class CreditCog(commands.Cog):
     @app_commands.describe(
         scope="Which leaderboard to show.",
         days="Trailing days for the active leaderboard. Defaults to 30.",
+        season_id="Season id for the season leaderboard. Defaults to the latest season snapshot.",
     )
     @app_commands.choices(scope=LEADERBOARD_SCOPE_CHOICES)
     async def leaderboard(
@@ -411,6 +429,7 @@ class CreditCog(commands.Cog):
         interaction: discord.Interaction,
         scope: app_commands.Choice[str],
         days: int | None = None,
+        season_id: str | None = None,
     ) -> None:
         guild = interaction.guild
         if guild is None:
@@ -445,6 +464,18 @@ class CreditCog(commands.Cog):
                     entries=entries,
                     days=resolved_days,
                 )
+            elif scope.value == "season":
+                season_result: SeasonLeaderboardResult = await asyncio.to_thread(
+                    get_season_leaderboard,
+                    guild_id=guild.id,
+                    season_id=season_id,
+                )
+                embed = await self._build_leaderboard_embed(
+                    guild=guild,
+                    scope=scope.value,
+                    entries=season_result.entries,
+                    season_id=season_result.season_id,
+                )
             else:
                 entries = await asyncio.to_thread(
                     get_all_time_leaderboard,
@@ -468,6 +499,68 @@ class CreditCog(commands.Cog):
             return
 
         await safe_send(interaction, embed=embed, ephemeral=True)
+
+    @season.command(
+        name="end",
+        description="Snapshot the current season and start a new one.",
+    )
+    @app_commands.describe(
+        next_season_id="Optional id to use for the next active season.",
+    )
+    async def season_end(
+        self,
+        interaction: discord.Interaction,
+        next_season_id: str | None = None,
+    ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await safe_send(
+                interaction,
+                content="This command can only be used in a server.",
+                ephemeral=True,
+            )
+            return
+
+        user = interaction.user
+        if not isinstance(user, discord.Member) or not user.guild_permissions.manage_guild:
+            await safe_send(
+                interaction,
+                content="You need Manage Server permission to end a season.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            result = await asyncio.to_thread(
+                finalize_current_season,
+                guild_id=guild.id,
+                next_season_id=next_season_id,
+            )
+        except ValueError as exc:
+            await safe_send(interaction, content=str(exc), ephemeral=True)
+            return
+        except Exception as exc:
+            print(f"[ERROR] Failed to finalize season: {exc}")
+            await safe_send(
+                interaction,
+                content="Couldn't finalize the current season right now.",
+                ephemeral=True,
+            )
+            return
+
+        finalized_unix = int(result.finalized_at.timestamp())
+        await safe_send(
+            interaction,
+            content=(
+                f"Snapshotted season `{result.closed_season_id}` with "
+                f"**{result.snapshotted_users}** snapshot record(s).\n"
+                f"New active season: `{result.next_season_id}`\n"
+                f"Finalized at: <t:{finalized_unix}:F>"
+            ),
+            ephemeral=True,
+        )
 
 
 async def setup(bot: commands.Bot) -> None:
