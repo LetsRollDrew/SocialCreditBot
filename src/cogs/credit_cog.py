@@ -18,7 +18,14 @@ from discord.ext import commands
 
 from src.config import settings
 from src.db.repositories import allowance_repo, scores_repo
-from src.services import CreditServiceError, InsufficientAllowanceError, apply_credit_action
+from src.services import (
+    CreditServiceError,
+    InsufficientAllowanceError,
+    LeaderboardEntry,
+    apply_credit_action,
+    get_active_leaderboard,
+    get_all_time_leaderboard,
+)
 from src.utils.safe_send import safe_send
 
 
@@ -34,6 +41,12 @@ def _int_or_default(value, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return int(default)
+
+
+LEADERBOARD_SCOPE_CHOICES = [
+    app_commands.Choice(name="all-time", value="all-time"),
+    app_commands.Choice(name="active", value="active"),
+]
 
 
 class CreditCog(commands.Cog):
@@ -116,6 +129,78 @@ class CreditCog(commands.Cog):
         if reason:
             lines.append(f"Reason: {reason}")
         return "\n".join(lines)
+
+    async def _resolve_member_name(
+        self,
+        guild: discord.Guild,
+        user_id: int,
+        *,
+        cache: dict[int, discord.Member | None],
+    ) -> str:
+        if user_id in cache:
+            cached = cache[user_id]
+            if cached is None:
+                return f"User {user_id}"
+            return cached.display_name
+
+        member = guild.get_member(user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(user_id)
+            except (discord.Forbidden, discord.HTTPException, discord.NotFound):
+                cache[user_id] = None
+                return f"User {user_id}"
+
+        cache[user_id] = member
+        return member.display_name
+
+    async def _build_leaderboard_embed(
+        self,
+        *,
+        guild: discord.Guild,
+        scope: str,
+        entries: list[LeaderboardEntry],
+        days: int | None = None,
+    ) -> discord.Embed:
+        if scope == "active":
+            title = "Social Credit Leaderboard: Active"
+            description = f"Top 10 net score change over the last {days} day(s)."
+        else:
+            title = "Social Credit Leaderboard: All-Time"
+            description = "Top 10 members by current social credit score."
+
+        embed = discord.Embed(
+            title=title,
+            description=description,
+            color=discord.Color.gold(),
+        )
+
+        if not entries:
+            embed.add_field(
+                name="No entries yet",
+                value="No social credit data is available for this leaderboard yet.",
+                inline=False,
+            )
+            return embed
+
+        member_cache: dict[int, discord.Member | None] = {}
+        lines: list[str] = []
+        for rank, entry in enumerate(entries, start=1):
+            name = await self._resolve_member_name(
+                guild,
+                entry.user_id,
+                cache=member_cache,
+            )
+            score_text = (
+                f"{entry.score:+d} credit"
+                if scope == "active"
+                else f"{entry.score} credit"
+            )
+            lines.append(f"**#{rank}** {name} - {score_text}")
+
+        embed.add_field(name="\u200b", value="\n".join(lines), inline=False)
+        embed.set_footer(text="Names are resolved best-effort from this server.")
+        return embed
 
     async def _apply_credit_change(
         self,
@@ -311,6 +396,78 @@ class CreditCog(commands.Cog):
             ),
             ephemeral=True,
         )
+
+    @credit.command(
+        name="leaderboard",
+        description="Show the social credit leaderboard.",
+    )
+    @app_commands.describe(
+        scope="Which leaderboard to show.",
+        days="Trailing days for the active leaderboard. Defaults to 30.",
+    )
+    @app_commands.choices(scope=LEADERBOARD_SCOPE_CHOICES)
+    async def leaderboard(
+        self,
+        interaction: discord.Interaction,
+        scope: app_commands.Choice[str],
+        days: int | None = None,
+    ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await safe_send(
+                interaction,
+                content="This command can only be used in a server.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        if days is not None and days < 1:
+            await safe_send(
+                interaction,
+                content="Days must be at least 1.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            if scope.value == "active":
+                resolved_days = days or 30
+                entries = await asyncio.to_thread(
+                    get_active_leaderboard,
+                    guild_id=guild.id,
+                    days=resolved_days,
+                )
+                embed = await self._build_leaderboard_embed(
+                    guild=guild,
+                    scope=scope.value,
+                    entries=entries,
+                    days=resolved_days,
+                )
+            else:
+                entries = await asyncio.to_thread(
+                    get_all_time_leaderboard,
+                    guild_id=guild.id,
+                )
+                embed = await self._build_leaderboard_embed(
+                    guild=guild,
+                    scope=scope.value,
+                    entries=entries,
+                )
+        except ValueError as exc:
+            await safe_send(interaction, content=str(exc), ephemeral=True)
+            return
+        except Exception as exc:
+            print(f"[ERROR] Failed to load leaderboard: {exc}")
+            await safe_send(
+                interaction,
+                content="Couldn't load the leaderboard right now.",
+                ephemeral=True,
+            )
+            return
+
+        await safe_send(interaction, embed=embed, ephemeral=True)
 
 
 async def setup(bot: commands.Bot) -> None:
