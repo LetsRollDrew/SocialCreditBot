@@ -20,6 +20,8 @@ from src.db.indexes import ensure_indexes_on_startup
 
 load_dotenv()
 
+EXTENSIONS = ("src.cogs.credit_cog",)
+
 TOKEN = settings.discord_token()
 
 intents = discord.Intents.default()
@@ -36,7 +38,13 @@ class SocialCreditBot(commands.Bot):
             except Exception as exc:
                 print(f"Index init failed: {exc}")
 
+        await self._load_extensions()
         await self._sync_app_commands()
+
+    async def _load_extensions(self) -> None:
+        for extension in EXTENSIONS:
+            await self.load_extension(extension)
+            print(f"[LOAD] Loaded extension {extension}")
 
     async def _sync_app_commands(self) -> None:
         if DEV_GUILD_ID and settings.app_env() != "production":
