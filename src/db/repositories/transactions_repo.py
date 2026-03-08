@@ -97,21 +97,15 @@ def list_transactions_for_target(
     return list(cursor)
 
 
-def aggregate_target_deltas_since(
+def _aggregate_target_deltas(
     *,
-    guild_id: int,
-    since: datetime,
-    limit: int = 10,
+    match_filter: dict[str, Any],
+    limit: int | None,
     db=None,
 ) -> list[dict[str, Any]]:
     col = get_collection(db)
     pipeline = [
-        {
-            "$match": {
-                "guild_id": int(guild_id),
-                "created_at": {"$gte": since},
-            }
-        },
+        {"$match": dict(match_filter)},
         {
             "$project": {
                 "to_user_id": 1,
@@ -131,9 +125,44 @@ def aggregate_target_deltas_since(
             }
         },
         {"$sort": {"delta_score": -1, "_id": 1}},
-        {"$limit": max(1, int(limit))},
     ]
+    if limit is not None:
+        pipeline.append({"$limit": max(1, int(limit))})
     return list(col.aggregate(pipeline))
+
+
+def aggregate_target_deltas_since(
+    *,
+    guild_id: int,
+    since: datetime,
+    limit: int = 10,
+    db=None,
+) -> list[dict[str, Any]]:
+    return _aggregate_target_deltas(
+        match_filter={
+            "guild_id": int(guild_id),
+            "created_at": {"$gte": since},
+        },
+        limit=limit,
+        db=db,
+    )
+
+
+def aggregate_target_deltas_for_season(
+    *,
+    guild_id: int,
+    season_id: str,
+    limit: int | None = None,
+    db=None,
+) -> list[dict[str, Any]]:
+    return _aggregate_target_deltas(
+        match_filter={
+            "guild_id": int(guild_id),
+            "season_id": str(season_id),
+        },
+        limit=limit,
+        db=db,
+    )
 
 
 def delete_transaction(*, transaction_id: Any, db=None) -> int:

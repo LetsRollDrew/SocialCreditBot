@@ -46,9 +46,9 @@ def ensure_indexes(db) -> None:
         name="guild_credit_config_guild_unique",
     )
 
-    db["season_rollups"].create_index(
+    db["season_snapshots"].create_index(
         [("guild_id", ASCENDING), ("season_id", ASCENDING), ("delta_score", DESCENDING)],
-        name="season_rollups_guild_season_delta_desc",
+        name="season_snapshots_guild_season_delta_desc",
     )
 
 
@@ -58,4 +58,3 @@ def ensure_indexes_on_startup() -> None:
         print("MONGO_URI not set, skipping index init")
         return
     ensure_indexes(db)
-
