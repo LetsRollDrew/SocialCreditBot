@@ -176,6 +176,23 @@ class FakeTransactionsRepo:
         return f"txn-{len(self.docs)}"
 
 
+class FakeGuildConfigRepo:
+    def __init__(self, *, current_season_id: str = "season-alpha", calls=None):
+        self.current_season_id = current_season_id
+        self.calls = calls if calls is not None else []
+
+    def ensure_current_season_id(
+        self,
+        *,
+        guild_id: int,
+        current_season_id: str,
+        updated_at=None,
+        db=None,
+    ) -> str:
+        self.calls.append("config.ensure_current_season_id")
+        return self.current_season_id
+
+
 def test_apply_credit_action_creates_allowance_updates_score_and_logs_transaction():
     calls: list[str] = []
     allowance = FakeAllowanceRepo(calls=calls)
@@ -194,6 +211,7 @@ def test_apply_credit_action_creates_allowance_updates_score_and_logs_transactio
         metadata={"source": "unit-test"},
         rules=CreditRules(max_per_action=5, min_score=0),
         daily_allowance=10,
+        season_id="season-alpha",
         now=now,
         allowance_repo_module=allowance,
         scores_repo_module=scores,
@@ -203,6 +221,7 @@ def test_apply_credit_action_creates_allowance_updates_score_and_logs_transactio
     assert result.new_score == 3
     assert result.previous_score == 0
     assert result.remaining_allowance == 7
+    assert result.season_id == "season-alpha"
     assert result.transaction_id == "txn-1"
     assert allowance.doc["remaining"] == 7
     assert scores.doc["score"] == 3
@@ -215,7 +234,7 @@ def test_apply_credit_action_creates_allowance_updates_score_and_logs_transactio
             "amount": 3,
             "day_key": "2026-03-08",
             "reason": "fair point",
-            "season_id": None,
+            "season_id": "season-alpha",
             "created_at": now,
             "metadata": {"source": "unit-test"},
         }
@@ -246,6 +265,7 @@ def test_apply_credit_action_rejects_overspend_without_score_or_transaction_chan
             direction="give",
             amount=3,
             day_key="2026-03-08",
+            season_id="season-alpha",
             rules=CreditRules(max_per_action=5, min_score=0),
             daily_allowance=10,
             allowance_repo_module=allowance,
@@ -273,6 +293,7 @@ def test_apply_credit_action_rolls_back_new_allowance_when_score_write_fails():
             direction="give",
             amount=3,
             day_key="2026-03-08",
+            season_id="season-alpha",
             rules=CreditRules(max_per_action=5, min_score=0),
             daily_allowance=10,
             allowance_repo_module=allowance,
@@ -313,6 +334,7 @@ def test_apply_credit_action_rolls_back_score_and_allowance_when_transaction_wri
             direction="take",
             amount=3,
             day_key="2026-03-08",
+            season_id="season-alpha",
             rules=CreditRules(max_per_action=5, min_score=0),
             daily_allowance=10,
             allowance_repo_module=allowance,
@@ -331,4 +353,38 @@ def test_apply_credit_action_rolls_back_score_and_allowance_when_transaction_wri
         "transactions.insert",
         "scores.upsert",
         "allowance.set_remaining",
+    ]
+
+
+def test_apply_credit_action_uses_active_season_from_guild_config_when_not_provided():
+    calls: list[str] = []
+    allowance = FakeAllowanceRepo(calls=calls)
+    scores = FakeScoresRepo(calls=calls)
+    transactions = FakeTransactionsRepo(calls=calls)
+    config = FakeGuildConfigRepo(current_season_id="season-live", calls=calls)
+
+    result = apply_credit_action(
+        guild_id=123,
+        actor_user_id=1,
+        target_user_id=2,
+        direction="give",
+        amount=2,
+        day_key="2026-03-08",
+        rules=CreditRules(max_per_action=5, min_score=0),
+        daily_allowance=10,
+        allowance_repo_module=allowance,
+        scores_repo_module=scores,
+        transactions_repo_module=transactions,
+        config_repo_module=config,
+    )
+
+    assert result.season_id == "season-live"
+    assert transactions.docs[0]["season_id"] == "season-live"
+    assert calls == [
+        "config.ensure_current_season_id",
+        "allowance.ensure",
+        "allowance.try_decrement",
+        "scores.get",
+        "scores.upsert",
+        "transactions.insert",
     ]

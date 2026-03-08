@@ -14,6 +14,7 @@ from typing import Any
 
 from src.config import settings
 from src.core.credit import CreditRules, Direction, apply_score_delta, validate_action
+from src.domain.season import generate_season_id, normalize_season_id
 
 
 def _utcnow() -> datetime:
@@ -62,6 +63,7 @@ class CreditActionResult:
     new_score: int
     remaining_allowance: int
     day_key: str
+    season_id: str
     transaction_id: Any
 
 
@@ -71,6 +73,29 @@ class CreditServiceError(RuntimeError):
 
 class InsufficientAllowanceError(CreditServiceError):
     pass
+
+
+def _resolve_season_id(
+    *,
+    guild_id: int,
+    season_id: str | None,
+    updated_at: datetime,
+    db,
+    config_repo_module,
+) -> str:
+    if season_id is not None:
+        return normalize_season_id(season_id)
+
+    config_repo_module = _resolve_repo_module(
+        config_repo_module,
+        "src.db.repositories.guild_config_repo",
+    )
+    return config_repo_module.ensure_current_season_id(
+        guild_id=guild_id,
+        current_season_id=generate_season_id(now=updated_at),
+        updated_at=updated_at,
+        db=db,
+    )
 
 
 def _restore_score(
@@ -148,6 +173,7 @@ def apply_credit_action(
     allowance_repo_module=None,
     scores_repo_module=None,
     transactions_repo_module=None,
+    config_repo_module=None,
 ) -> CreditActionResult:
     resolved_rules = _resolve_rules(rules)
     resolved_daily_allowance = _resolve_daily_allowance(daily_allowance)
@@ -171,6 +197,13 @@ def apply_credit_action(
         rules=resolved_rules,
     )
     ts = now or _utcnow()
+    resolved_season_id = _resolve_season_id(
+        guild_id=guild_id,
+        season_id=season_id,
+        updated_at=ts,
+        db=db,
+        config_repo_module=config_repo_module,
+    )
 
     allowance_doc, allowance_created = allowance_repo_module.ensure_allowance(
         guild_id=guild_id,
@@ -243,7 +276,7 @@ def apply_credit_action(
             amount=action.amount,
             day_key=day_key,
             reason=reason,
-            season_id=season_id,
+            season_id=resolved_season_id,
             created_at=ts,
             metadata=metadata,
             db=db,
@@ -294,5 +327,6 @@ def apply_credit_action(
         new_score=new_score,
         remaining_allowance=previous_remaining - action.amount,
         day_key=str(day_key),
+        season_id=resolved_season_id,
         transaction_id=transaction_id,
     )
