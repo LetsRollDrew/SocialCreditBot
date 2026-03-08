@@ -37,6 +37,38 @@ def get_allowance_doc(
     )
 
 
+def ensure_allowance(
+    *,
+    guild_id: int,
+    user_id: int,
+    day_key: str,
+    remaining: int,
+    updated_at: datetime | None = None,
+    db=None,
+) -> tuple[dict[str, Any], bool]:
+    """
+    Ensure a daily allowance document exists without resetting an existing balance.
+
+    Returns the current document and whether this call inserted it.
+    """
+    col = get_collection(db)
+    ts = updated_at or _utcnow()
+    result = col.update_one(
+        {"guild_id": int(guild_id), "user_id": int(user_id), "day_key": str(day_key)},
+        {"$setOnInsert": {"remaining": int(remaining), "updated_at": ts}},
+        upsert=True,
+    )
+    doc = get_allowance_doc(
+        guild_id=guild_id,
+        user_id=user_id,
+        day_key=day_key,
+        db=db,
+    )
+    if doc is None:
+        raise RuntimeError("Failed to ensure daily allowance document.")
+    return doc, bool(result.upserted_id)
+
+
 def upsert_allowance(
     *,
     guild_id: int,
@@ -123,4 +155,3 @@ def list_allowances_for_day(
 ) -> list[dict[str, Any]]:
     col = get_collection(db)
     return list(col.find({"guild_id": int(guild_id), "day_key": str(day_key)}))
-
