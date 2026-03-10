@@ -1,12 +1,13 @@
 ###############################################################
 # File: guild_config_repo.py
 #
-# Description: Helpers for guild_credit_config storag
+# Description: Helpers for guild_credit_config storage.
 ###############################################################
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Any, Iterable
 
 from src.db.mongo import get_db
 
@@ -26,6 +27,113 @@ def get_collection(db=None):
 def get_config_doc(*, guild_id: int, db=None) -> dict | None:
     col = get_collection(db)
     return col.find_one({"guild_id": int(guild_id)})
+
+
+def normalize_thresholds(
+    thresholds: Iterable[dict[str, Any] | tuple[int, int]],
+) -> list[dict[str, int]]:
+    by_role_id: dict[int, int] = {}
+    for threshold in thresholds:
+        if isinstance(threshold, tuple):
+            min_score_raw, role_id_raw = threshold
+        else:
+            min_score_raw = threshold.get("min_score")
+            role_id_raw = threshold.get("role_id")
+
+        try:
+            min_score = int(min_score_raw)
+            role_id = int(role_id_raw)
+        except (TypeError, ValueError):
+            continue
+
+        if role_id <= 0:
+            continue
+        by_role_id[role_id] = min_score
+
+    ordered = sorted(by_role_id.items(), key=lambda item: (item[1], item[0]))
+    return [
+        {"min_score": int(min_score), "role_id": int(role_id)}
+        for (role_id, min_score) in ordered
+    ]
+
+
+def get_thresholds(*, guild_id: int, db=None) -> list[dict[str, int]]:
+    doc = get_config_doc(guild_id=guild_id, db=db)
+    if doc is None:
+        return []
+    raw = doc.get("thresholds", [])
+    if not isinstance(raw, list):
+        return []
+    return normalize_thresholds(raw)
+
+
+def set_thresholds(
+    *,
+    guild_id: int,
+    thresholds: Iterable[dict[str, Any] | tuple[int, int]],
+    updated_at: datetime | None = None,
+    db=None,
+) -> list[dict[str, int]]:
+    col = get_collection(db)
+    ts = updated_at or _utcnow()
+    normalized = normalize_thresholds(thresholds)
+    col.update_one(
+        {"guild_id": int(guild_id)},
+        {
+            "$set": {
+                "thresholds": normalized,
+                "updated_at": ts,
+            }
+        },
+        upsert=True,
+    )
+    return normalized
+
+
+def upsert_threshold(
+    *,
+    guild_id: int,
+    min_score: int,
+    role_id: int,
+    updated_at: datetime | None = None,
+    db=None,
+) -> list[dict[str, int]]:
+    existing = get_thresholds(guild_id=guild_id, db=db)
+    next_thresholds = [
+        threshold for threshold in existing if int(threshold["role_id"]) != int(role_id)
+    ]
+    next_thresholds.append(
+        {"min_score": int(min_score), "role_id": int(role_id)}
+    )
+    return set_thresholds(
+        guild_id=guild_id,
+        thresholds=next_thresholds,
+        updated_at=updated_at,
+        db=db,
+    )
+
+
+def remove_threshold(
+    *,
+    guild_id: int,
+    role_id: int,
+    updated_at: datetime | None = None,
+    db=None,
+) -> bool:
+    existing = get_thresholds(guild_id=guild_id, db=db)
+    next_thresholds = [
+        threshold for threshold in existing if int(threshold["role_id"]) != int(role_id)
+    ]
+    removed = len(next_thresholds) != len(existing)
+    if not removed:
+        return False
+    set_thresholds(
+        guild_id=guild_id,
+        thresholds=next_thresholds,
+        updated_at=updated_at,
+        db=db,
+    )
+    return True
 
 
 def get_current_season_id(*, guild_id: int, db=None) -> str | None:
