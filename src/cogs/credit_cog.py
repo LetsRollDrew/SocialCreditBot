@@ -17,17 +17,20 @@ from discord import app_commands
 from discord.ext import commands
 
 from src.config import settings
-from src.db.repositories import allowance_repo, scores_repo
+from src.db.repositories import allowance_repo, guild_config_repo, scores_repo
 from src.services import (
     CreditServiceError,
     InsufficientAllowanceError,
     LeaderboardEntry,
+    RoleThreshold,
     SeasonLeaderboardResult,
     apply_credit_action,
     finalize_current_season,
     get_active_leaderboard,
     get_all_time_leaderboard,
     get_season_leaderboard,
+    normalize_role_thresholds,
+    sync_member_threshold_role,
 )
 from src.utils.safe_send import safe_send
 
@@ -62,6 +65,12 @@ class CreditCog(commands.Cog):
     season = app_commands.Group(
         name="season",
         description="Manage social credit seasons.",
+        parent=credit,
+        guild_only=True,
+    )
+    thresholds = app_commands.Group(
+        name="thresholds",
+        description="Manage score threshold roles.",
         parent=credit,
         guild_only=True,
     )
@@ -139,6 +148,78 @@ class CreditCog(commands.Cog):
         if reason:
             lines.append(f"Reason: {reason}")
         return "\n".join(lines)
+
+    @staticmethod
+    def _format_threshold_label(
+        *,
+        guild: discord.Guild,
+        threshold: RoleThreshold,
+    ) -> str:
+        role = guild.get_role(threshold.role_id)
+        if role is None:
+            role_label = f"Deleted role `{threshold.role_id}`"
+        else:
+            role_label = role.mention
+        return f"`{threshold.min_score:+d}` -> {role_label}"
+
+    @staticmethod
+    async def _load_thresholds(*, guild_id: int) -> list[RoleThreshold]:
+        raw = await asyncio.to_thread(
+            guild_config_repo.get_thresholds,
+            guild_id=guild_id,
+        )
+        return normalize_role_thresholds(raw)
+
+    @staticmethod
+    async def _upsert_threshold(
+        *,
+        guild_id: int,
+        min_score: int,
+        role_id: int,
+    ) -> list[RoleThreshold]:
+        raw = await asyncio.to_thread(
+            guild_config_repo.upsert_threshold,
+            guild_id=guild_id,
+            min_score=min_score,
+            role_id=role_id,
+        )
+        return normalize_role_thresholds(raw)
+
+    @staticmethod
+    async def _remove_threshold(*, guild_id: int, role_id: int) -> bool:
+        return await asyncio.to_thread(
+            guild_config_repo.remove_threshold,
+            guild_id=guild_id,
+            role_id=role_id,
+        )
+
+    @staticmethod
+    async def _require_manage_guild(interaction: discord.Interaction) -> bool:
+        user = interaction.user
+        if isinstance(user, discord.Member) and user.guild_permissions.manage_guild:
+            return True
+        await safe_send(
+            interaction,
+            content="You need Manage Server permission to use that command.",
+            ephemeral=True,
+        )
+        return False
+
+    async def _sync_threshold_role_for_member(
+        self,
+        *,
+        guild_id: int,
+        member: discord.Member,
+        score: int,
+    ) -> None:
+        try:
+            await sync_member_threshold_role(
+                member,
+                guild_id=guild_id,
+                score=score,
+            )
+        except Exception as exc:
+            print(f"[ERROR] Failed to sync threshold roles: {exc}")
 
     async def _resolve_member_name(
         self,
@@ -281,6 +362,12 @@ class CreditCog(commands.Cog):
                 ephemeral=True,
             )
             return
+
+        await self._sync_threshold_role_for_member(
+            guild_id=guild.id,
+            member=member,
+            score=result.new_score,
+        )
 
         await safe_send(
             interaction,
@@ -499,6 +586,162 @@ class CreditCog(commands.Cog):
             return
 
         await safe_send(interaction, embed=embed, ephemeral=True)
+
+    @thresholds.command(
+        name="add",
+        description="Add or update a score threshold role.",
+    )
+    @app_commands.describe(
+        min_score="Minimum score required for the role.",
+        role="Role to assign when the threshold is met.",
+    )
+    async def thresholds_add(
+        self,
+        interaction: discord.Interaction,
+        min_score: int,
+        role: discord.Role,
+    ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await safe_send(
+                interaction,
+                content="This command can only be used in a server.",
+                ephemeral=True,
+            )
+            return
+
+        if not await self._require_manage_guild(interaction):
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            thresholds = await self._upsert_threshold(
+                guild_id=guild.id,
+                min_score=min_score,
+                role_id=role.id,
+            )
+        except Exception as exc:
+            print(f"[ERROR] Failed to save threshold: {exc}")
+            await safe_send(
+                interaction,
+                content="Couldn't save that threshold right now.",
+                ephemeral=True,
+            )
+            return
+
+        lines = [
+            self._format_threshold_label(guild=guild, threshold=threshold)
+            for threshold in thresholds
+        ]
+        await safe_send(
+            interaction,
+            content=(
+                f"Saved threshold `{min_score:+d}` for {role.mention}.\n"
+                f"Current thresholds:\n{chr(10).join(lines)}"
+            ),
+            ephemeral=True,
+        )
+
+    @thresholds.command(
+        name="remove",
+        description="Remove a score threshold role.",
+    )
+    @app_commands.describe(role="Threshold role to remove.")
+    async def thresholds_remove(
+        self,
+        interaction: discord.Interaction,
+        role: discord.Role,
+    ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await safe_send(
+                interaction,
+                content="This command can only be used in a server.",
+                ephemeral=True,
+            )
+            return
+
+        if not await self._require_manage_guild(interaction):
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            removed = await self._remove_threshold(
+                guild_id=guild.id,
+                role_id=role.id,
+            )
+        except Exception as exc:
+            print(f"[ERROR] Failed to remove threshold: {exc}")
+            await safe_send(
+                interaction,
+                content="Couldn't remove that threshold right now.",
+                ephemeral=True,
+            )
+            return
+
+        if not removed:
+            await safe_send(
+                interaction,
+                content=f"{role.mention} is not configured as a threshold role.",
+                ephemeral=True,
+            )
+            return
+
+        await safe_send(
+            interaction,
+            content=f"Removed threshold role {role.mention}.",
+            ephemeral=True,
+        )
+
+    @thresholds.command(
+        name="list",
+        description="List the configured score threshold roles.",
+    )
+    async def thresholds_list(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await safe_send(
+                interaction,
+                content="This command can only be used in a server.",
+                ephemeral=True,
+            )
+            return
+
+        if not await self._require_manage_guild(interaction):
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            thresholds = await self._load_thresholds(guild_id=guild.id)
+        except Exception as exc:
+            print(f"[ERROR] Failed to load thresholds: {exc}")
+            await safe_send(
+                interaction,
+                content="Couldn't load threshold roles right now.",
+                ephemeral=True,
+            )
+            return
+
+        if not thresholds:
+            await safe_send(
+                interaction,
+                content="No threshold roles are configured for this server.",
+                ephemeral=True,
+            )
+            return
+
+        lines = [
+            self._format_threshold_label(guild=guild, threshold=threshold)
+            for threshold in thresholds
+        ]
+        await safe_send(
+            interaction,
+            content="Configured thresholds:\n" + "\n".join(lines),
+            ephemeral=True,
+        )
 
     @season.command(
         name="end",
