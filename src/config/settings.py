@@ -73,7 +73,7 @@ def reset_tz() -> str:
 
 @lru_cache(maxsize=1)
 def daily_allowance_default() -> int:
-    return max(0, _getenv_int("DAILY_ALLOWANCE_DEFAULT", 10))
+    return max(0, _getenv_int("DAILY_ALLOWANCE_DEFAULT", 3))
 
 
 @lru_cache(maxsize=1)
@@ -83,7 +83,7 @@ def max_per_action_default() -> int:
 
 @lru_cache(maxsize=1)
 def min_score_default() -> int:
-    return _getenv_int("MIN_SCORE_DEFAULT", 0)
+    return _getenv_int("MIN_SCORE_DEFAULT", -9999)
 
 
 @lru_cache(maxsize=1)

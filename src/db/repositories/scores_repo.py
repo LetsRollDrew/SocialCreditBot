@@ -67,6 +67,18 @@ def top_scores(
     return list(cursor)
 
 
+def get_rank(*, guild_id: int, user_id: int, db=None) -> int | None:
+    col = get_collection(db)
+    doc = col.find_one({"guild_id": int(guild_id), "user_id": int(user_id)})
+    if doc is None:
+        return None
+    score = doc.get("score", 0)
+    higher_count = col.count_documents(
+        {"guild_id": int(guild_id), "score": {"$gt": score}}
+    )
+    return higher_count + 1
+
+
 # probably going to use for resetting, future features like court cases where
 # some get awarded and some lose
 def bulk_upsert_scores(

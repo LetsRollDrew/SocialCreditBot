@@ -26,10 +26,10 @@ from src.services import (
     SeasonLeaderboardResult,
     apply_credit_action,
     finalize_current_season,
-    get_active_leaderboard,
     get_all_time_leaderboard,
     get_season_leaderboard,
     normalize_role_thresholds,
+    select_best_threshold,
     sync_member_threshold_role,
 )
 from src.utils.safe_send import safe_send
@@ -49,11 +49,6 @@ def _int_or_default(value, default: int = 0) -> int:
         return int(default)
 
 
-LEADERBOARD_SCOPE_CHOICES = [
-    app_commands.Choice(name="all-time", value="all-time"),
-    app_commands.Choice(name="active", value="active"),
-    app_commands.Choice(name="season", value="season"),
-]
 
 
 class CreditCog(commands.Cog):
@@ -68,9 +63,9 @@ class CreditCog(commands.Cog):
         parent=credit,
         guild_only=True,
     )
-    thresholds = app_commands.Group(
-        name="thresholds",
-        description="Manage score threshold roles.",
+    ranks = app_commands.Group(
+        name="ranks",
+        description="Manage score rank roles.",
         parent=credit,
         guild_only=True,
     )
@@ -138,10 +133,9 @@ class CreditCog(commands.Cog):
         member: discord.Member,
         reason: str | None,
     ) -> str:
-        verb = "Granted" if result.direction == "give" else "Revoked"
-        preposition = "to" if result.direction == "give" else "from"
+        verb = "Raised" if result.direction == "give" else "Lowered"
         lines = [
-            f"{verb} **{result.amount}** credit {preposition} {member.mention}.",
+            f"{verb} {member.display_name}'s Social Credit by **{result.amount}**.",
             f"New score: **{result.new_score}**",
             f"Remaining today: **{result.remaining_allowance}**",
         ]
@@ -160,7 +154,7 @@ class CreditCog(commands.Cog):
             role_label = f"Deleted role `{threshold.role_id}`"
         else:
             role_label = role.mention
-        return f"`{threshold.min_score:+d}` -> {role_label}"
+        return f"`{threshold.min_score:+d}`: {role_label}"
 
     @staticmethod
     async def _load_thresholds(*, guild_id: int) -> list[RoleThreshold]:
@@ -194,13 +188,32 @@ class CreditCog(commands.Cog):
         )
 
     @staticmethod
-    async def _require_manage_guild(interaction: discord.Interaction) -> bool:
+    async def _require_admin(interaction: discord.Interaction) -> bool:
         user = interaction.user
-        if isinstance(user, discord.Member) and user.guild_permissions.manage_guild:
+        if not isinstance(user, discord.Member):
+            await safe_send(
+                interaction,
+                content="You need a manager role or Manage Server permission to use that command.",
+                ephemeral=True,
+            )
+            return False
+        if user.guild_permissions.manage_guild:
             return True
+        user_role_ids = {role.id for role in user.roles}
+        env_ids = settings.manager_role_ids()
+        if env_ids and (user_role_ids & env_ids):
+            return True
+        guild = interaction.guild
+        if guild is not None:
+            guild_ids = await asyncio.to_thread(
+                guild_config_repo.get_manager_role_ids,
+                guild_id=guild.id,
+            )
+            if guild_ids and (user_role_ids & set(guild_ids)):
+                return True
         await safe_send(
             interaction,
-            content="You need Manage Server permission to use that command.",
+            content="You need a manager role or Manage Server permission to use that command.",
             ephemeral=True,
         )
         return False
@@ -245,60 +258,24 @@ class CreditCog(commands.Cog):
         cache[user_id] = member
         return member.display_name
 
-    async def _build_leaderboard_embed(
+    async def _build_display_entries(
         self,
-        *,
         guild: discord.Guild,
-        scope: str,
         entries: list[LeaderboardEntry],
-        days: int | None = None,
-        season_id: str | None = None,
-    ) -> discord.Embed:
-        if scope == "active":
-            title = "Social Credit Leaderboard: Active"
-            description = f"Top 10 net score change over the last {days} day(s)."
-        elif scope == "season":
-            title = "Social Credit Leaderboard: Season"
-            if season_id is None:
-                description = "No season snapshots are available yet."
-            else:
-                description = f"Top 10 members from season snapshot `{season_id}`."
-        else:
-            title = "Social Credit Leaderboard: All-Time"
-            description = "Top 10 members by current social credit score."
-
-        embed = discord.Embed(
-            title=title,
-            description=description,
-            color=discord.Color.gold(),
-        )
-
-        if not entries:
-            embed.add_field(
-                name="No entries yet",
-                value="No social credit data is available for this leaderboard yet.",
-                inline=False,
-            )
-            return embed
-
-        member_cache: dict[int, discord.Member | None] = {}
-        lines: list[str] = []
-        for rank, entry in enumerate(entries, start=1):
+        *,
+        signed: bool = False,
+        cache: dict[int, discord.Member | None],
+    ) -> list[dict[str, str]]:
+        result: list[dict[str, str]] = []
+        for entry in entries:
             name = await self._resolve_member_name(
-                guild,
-                entry.user_id,
-                cache=member_cache,
+                guild, entry.user_id, cache=cache
             )
-            score_text = (
-                f"{entry.score:+d} credit"
-                if scope in {"active", "season"}
-                else f"{entry.score} credit"
+            value = (
+                f"{entry.score:+d} credit" if signed else f"{entry.score} credit"
             )
-            lines.append(f"**#{rank}** {name} - {score_text}")
-
-        embed.add_field(name="\u200b", value="\n".join(lines), inline=False)
-        embed.set_footer(text="Names are resolved best-effort from this server.")
-        return embed
+            result.append({"name": name, "value": value})
+        return result
 
     async def _apply_credit_change(
         self,
@@ -379,7 +356,7 @@ class CreditCog(commands.Cog):
     @app_commands.describe(
         user="Member receiving the credit.",
         amount="How much credit to award.",
-        reason="Optional reason for the audit log.",
+        reason="To reminisce on social behavior",
     )
     async def give(
         self,
@@ -400,7 +377,7 @@ class CreditCog(commands.Cog):
     @app_commands.describe(
         user="Member losing the credit.",
         amount="How much credit to revoke.",
-        reason="Optional reason for the audit log.",
+        reason="To reminisce on social behavior",
     )
     async def take(
         self,
@@ -417,9 +394,13 @@ class CreditCog(commands.Cog):
             reason=reason,
         )
 
-    @credit.command(name="score", description="View a member's current social credit.")
-    @app_commands.describe(user="Member whose score you want to view.")
-    async def score(
+    @credit.command(name="score", description="View your own social credit profile.")
+    async def score(self, interaction: discord.Interaction) -> None:
+        await self.profile(interaction, user=None)
+
+    @credit.command(name="profile", description="View a member's social credit profile.")
+    @app_commands.describe(user="Member whose profile you want to view.")
+    async def profile(
         self,
         interaction: discord.Interaction,
         user: discord.Member | None = None,
@@ -438,20 +419,36 @@ class CreditCog(commands.Cog):
 
         try:
             score_value = await self._fetch_score(guild_id=guild.id, user_id=member.id)
+            thresholds = await self._load_thresholds(guild_id=guild.id)
+            best = select_best_threshold(score=score_value, thresholds=thresholds)
         except Exception as exc:
-            print(f"[ERROR] Failed to fetch score: {exc}")
+            print(f"[ERROR] Failed to load profile: {exc}")
             await safe_send(
                 interaction,
-                content="Couldn't load that score right now.",
+                content="Couldn't load that profile right now.",
                 ephemeral=True,
             )
             return
 
-        await safe_send(
-            interaction,
-            content=f"{member.mention} currently has **{score_value}** social credit.",
-            ephemeral=True,
+        embed = discord.Embed(
+            title=f"{member.display_name}'s Social Credit Profile",
+            color=discord.Color.gold(),
         )
+        embed.set_thumbnail(url=member.display_avatar.url)
+        embed.add_field(
+            name="Social Credit Score",
+            value=f"**{score_value}**",
+            inline=True,
+        )
+
+        if best is not None:
+            role = guild.get_role(best.role_id)
+            role_text = role.mention if role else f"Role `{best.role_id}`"
+        else:
+            role_text = "None"
+        embed.add_field(name="Rank", value=role_text, inline=True)
+
+        await safe_send(interaction, embed=embed, ephemeral=True)
 
     @credit.command(
         name="daily",
@@ -494,9 +491,7 @@ class CreditCog(commands.Cog):
             interaction,
             content=(
                 f"You have **{remaining} / {settings.daily_allowance_default()}** credit "
-                f"remaining for today (`{day_context.day_key}`).\n"
                 f"Next reset: <t:{reset_unix}:F> (<t:{reset_unix}:R>)\n"
-                f"Reset timezone: `{day_context.tz_name}`"
             ),
             ephemeral=True,
         )
@@ -505,19 +500,7 @@ class CreditCog(commands.Cog):
         name="leaderboard",
         description="Show the social credit leaderboard.",
     )
-    @app_commands.describe(
-        scope="Which leaderboard to show.",
-        days="Trailing days for the active leaderboard. Defaults to 30.",
-        season_id="Season id for the season leaderboard. Defaults to the latest season snapshot.",
-    )
-    @app_commands.choices(scope=LEADERBOARD_SCOPE_CHOICES)
-    async def leaderboard(
-        self,
-        interaction: discord.Interaction,
-        scope: app_commands.Choice[str],
-        days: int | None = None,
-        season_id: str | None = None,
-    ) -> None:
+    async def leaderboard(self, interaction: discord.Interaction) -> None:
         guild = interaction.guild
         if guild is None:
             await safe_send(
@@ -529,53 +512,13 @@ class CreditCog(commands.Cog):
 
         await interaction.response.defer(ephemeral=True)
 
-        if days is not None and days < 1:
-            await safe_send(
-                interaction,
-                content="Days must be at least 1.",
-                ephemeral=True,
-            )
-            return
-
         try:
-            if scope.value == "active":
-                resolved_days = days or 30
-                entries = await asyncio.to_thread(
-                    get_active_leaderboard,
-                    guild_id=guild.id,
-                    days=resolved_days,
-                )
-                embed = await self._build_leaderboard_embed(
-                    guild=guild,
-                    scope=scope.value,
-                    entries=entries,
-                    days=resolved_days,
-                )
-            elif scope.value == "season":
-                season_result: SeasonLeaderboardResult = await asyncio.to_thread(
-                    get_season_leaderboard,
-                    guild_id=guild.id,
-                    season_id=season_id,
-                )
-                embed = await self._build_leaderboard_embed(
-                    guild=guild,
-                    scope=scope.value,
-                    entries=season_result.entries,
-                    season_id=season_result.season_id,
-                )
-            else:
-                entries = await asyncio.to_thread(
-                    get_all_time_leaderboard,
-                    guild_id=guild.id,
-                )
-                embed = await self._build_leaderboard_embed(
-                    guild=guild,
-                    scope=scope.value,
-                    entries=entries,
-                )
-        except ValueError as exc:
-            await safe_send(interaction, content=str(exc), ephemeral=True)
-            return
+            all_time_entries = await asyncio.to_thread(
+                get_all_time_leaderboard, guild_id=guild.id
+            )
+            season_result: SeasonLeaderboardResult = await asyncio.to_thread(
+                get_season_leaderboard, guild_id=guild.id
+            )
         except Exception as exc:
             print(f"[ERROR] Failed to load leaderboard: {exc}")
             await safe_send(
@@ -585,17 +528,49 @@ class CreditCog(commands.Cog):
             )
             return
 
-        await safe_send(interaction, embed=embed, ephemeral=True)
+        member_cache: dict[int, discord.Member | None] = {}
+        season_label = (
+            f"Top 10 members from season `{season_result.season_id}`."
+            if season_result.season_id
+            else "No active season data yet."
+        )
 
-    @thresholds.command(
+        datasets = {
+            "all-time": {
+                "label": "Top 10 members by current social credit score.",
+                "entries": await self._build_display_entries(
+                    guild, all_time_entries, cache=member_cache
+                ),
+                "select_label": "All Time",
+            },
+            "season": {
+                "label": season_label,
+                "entries": await self._build_display_entries(
+                    guild, season_result.entries, signed=True, cache=member_cache
+                ),
+                "select_label": "Active Season",
+            },
+        }
+
+        view = CreditLeaderboardView(
+            datasets,
+            initial_key="all-time",
+            requester=interaction.user,
+            title="Social Credit Leaderboard",
+            thumbnail_url=guild.icon.url if guild.icon else None,
+        )
+        embed = view.build_embed()
+        await safe_send(interaction, embed=embed, view=view, ephemeral=True)
+
+    @ranks.command(
         name="add",
-        description="Add or update a score threshold role.",
+        description="Add or update a score rank role.",
     )
     @app_commands.describe(
-        min_score="Minimum score required for the role.",
-        role="Role to assign when the threshold is met.",
+        min_score="Minimum score required for the rank.",
+        role="Role to assign when the rank is reached.",
     )
-    async def thresholds_add(
+    async def ranks_add(
         self,
         interaction: discord.Interaction,
         min_score: int,
@@ -610,7 +585,7 @@ class CreditCog(commands.Cog):
             )
             return
 
-        if not await self._require_manage_guild(interaction):
+        if not await self._require_admin(interaction):
             return
 
         await interaction.response.defer(ephemeral=True)
@@ -622,10 +597,10 @@ class CreditCog(commands.Cog):
                 role_id=role.id,
             )
         except Exception as exc:
-            print(f"[ERROR] Failed to save threshold: {exc}")
+            print(f"[ERROR] Failed to save rank: {exc}")
             await safe_send(
                 interaction,
-                content="Couldn't save that threshold right now.",
+                content="Couldn't save that rank right now.",
                 ephemeral=True,
             )
             return
@@ -637,18 +612,18 @@ class CreditCog(commands.Cog):
         await safe_send(
             interaction,
             content=(
-                f"Saved threshold `{min_score:+d}` for {role.mention}.\n"
-                f"Current thresholds:\n{chr(10).join(lines)}"
+                f"Saved rank `{min_score:+d}` for {role.mention}.\n"
+                f"Current ranks:\n{chr(10).join(lines)}"
             ),
             ephemeral=True,
         )
 
-    @thresholds.command(
+    @ranks.command(
         name="remove",
-        description="Remove a score threshold role.",
+        description="Remove a score rank role.",
     )
-    @app_commands.describe(role="Threshold role to remove.")
-    async def thresholds_remove(
+    @app_commands.describe(role="Rank role to remove.")
+    async def ranks_remove(
         self,
         interaction: discord.Interaction,
         role: discord.Role,
@@ -662,7 +637,7 @@ class CreditCog(commands.Cog):
             )
             return
 
-        if not await self._require_manage_guild(interaction):
+        if not await self._require_admin(interaction):
             return
 
         await interaction.response.defer(ephemeral=True)
@@ -673,10 +648,10 @@ class CreditCog(commands.Cog):
                 role_id=role.id,
             )
         except Exception as exc:
-            print(f"[ERROR] Failed to remove threshold: {exc}")
+            print(f"[ERROR] Failed to remove rank: {exc}")
             await safe_send(
                 interaction,
-                content="Couldn't remove that threshold right now.",
+                content="Couldn't remove that rank right now.",
                 ephemeral=True,
             )
             return
@@ -684,22 +659,22 @@ class CreditCog(commands.Cog):
         if not removed:
             await safe_send(
                 interaction,
-                content=f"{role.mention} is not configured as a threshold role.",
+                content=f"{role.mention} is not configured as a rank role.",
                 ephemeral=True,
             )
             return
 
         await safe_send(
             interaction,
-            content=f"Removed threshold role {role.mention}.",
+            content=f"Removed rank role {role.mention}.",
             ephemeral=True,
         )
 
-    @thresholds.command(
+    @ranks.command(
         name="list",
-        description="List the configured score threshold roles.",
+        description="List the configured score rank roles.",
     )
-    async def thresholds_list(self, interaction: discord.Interaction) -> None:
+    async def ranks_list(self, interaction: discord.Interaction) -> None:
         guild = interaction.guild
         if guild is None:
             await safe_send(
@@ -709,7 +684,7 @@ class CreditCog(commands.Cog):
             )
             return
 
-        if not await self._require_manage_guild(interaction):
+        if not await self._require_admin(interaction):
             return
 
         await interaction.response.defer(ephemeral=True)
@@ -717,10 +692,10 @@ class CreditCog(commands.Cog):
         try:
             thresholds = await self._load_thresholds(guild_id=guild.id)
         except Exception as exc:
-            print(f"[ERROR] Failed to load thresholds: {exc}")
+            print(f"[ERROR] Failed to load ranks: {exc}")
             await safe_send(
                 interaction,
-                content="Couldn't load threshold roles right now.",
+                content="Couldn't load rank roles right now.",
                 ephemeral=True,
             )
             return
@@ -728,7 +703,7 @@ class CreditCog(commands.Cog):
         if not thresholds:
             await safe_send(
                 interaction,
-                content="No threshold roles are configured for this server.",
+                content="No rank roles are configured for this server.",
                 ephemeral=True,
             )
             return
@@ -739,7 +714,7 @@ class CreditCog(commands.Cog):
         ]
         await safe_send(
             interaction,
-            content="Configured thresholds:\n" + "\n".join(lines),
+            content="Configured ranks:\n" + "\n".join(lines),
             ephemeral=True,
         )
 
@@ -764,13 +739,7 @@ class CreditCog(commands.Cog):
             )
             return
 
-        user = interaction.user
-        if not isinstance(user, discord.Member) or not user.guild_permissions.manage_guild:
-            await safe_send(
-                interaction,
-                content="You need Manage Server permission to end a season.",
-                ephemeral=True,
-            )
+        if not await self._require_admin(interaction):
             return
 
         await interaction.response.defer(ephemeral=True)
@@ -804,6 +773,81 @@ class CreditCog(commands.Cog):
             ),
             ephemeral=True,
         )
+
+
+class LeaderboardCategorySelect(discord.ui.Select):
+    def __init__(self, parent: "CreditLeaderboardView"):
+        options = [
+            discord.SelectOption(
+                label=data["select_label"],
+                value=key,
+                default=(key == parent.current_key),
+            )
+            for key, data in parent.datasets.items()
+        ]
+        super().__init__(placeholder="Choose a leaderboard", options=options)
+        self.parent_view = parent
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.parent_view.requester_id:
+            await interaction.response.send_message(
+                "Not your leaderboard!", ephemeral=True
+            )
+            return
+        selected = self.values[0]
+        self.parent_view.current_key = selected
+        for option in self.options:
+            option.default = option.value == selected
+        await interaction.response.edit_message(
+            embed=self.parent_view.build_embed(),
+            view=self.parent_view,
+        )
+
+
+class CreditLeaderboardView(discord.ui.View):
+    def __init__(
+        self,
+        datasets: dict[str, dict],
+        initial_key: str,
+        requester: discord.User | discord.Member,
+        *,
+        title: str | None = None,
+        thumbnail_url: str | None = None,
+    ):
+        super().__init__(timeout=480)
+        self.datasets = datasets
+        self.current_key = initial_key
+        self.requester_id = requester.id
+        self.custom_title = title
+        self.thumbnail_url = thumbnail_url
+        self.add_item(LeaderboardCategorySelect(self))
+
+    def build_embed(self) -> discord.Embed:
+        data = self.datasets[self.current_key]
+        embed = discord.Embed(
+            title=self.custom_title or "Social Credit Leaderboard",
+            description=data["label"],
+            color=discord.Color.gold(),
+        )
+        if self.thumbnail_url:
+            embed.set_thumbnail(url=self.thumbnail_url)
+        entries = data.get("entries", [])
+        if entries:
+            lines = []
+            for i, entry in enumerate(entries, start=1):
+                lines.append(f"**#{i}** {entry['name']} - {entry['value']}")
+            embed.add_field(name="\u200b", value="\n".join(lines), inline=False)
+        else:
+            embed.add_field(
+                name="No entries yet",
+                value="No social credit data is available for this leaderboard yet.",
+                inline=False,
+            )
+        embed.set_footer(text="Use the selector below to change the leaderboard.")
+        return embed
+
+    async def on_timeout(self) -> None:
+        self.clear_items()
 
 
 async def setup(bot: commands.Bot) -> None:

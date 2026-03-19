@@ -25,7 +25,6 @@ EXTENSIONS = ("src.cogs.credit_cog",)
 TOKEN = settings.discord_token()
 
 intents = discord.Intents.default()
-intents.message_content = True
 
 DEV_GUILD_ID = settings.dev_guild_id()
 

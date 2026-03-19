@@ -168,6 +168,82 @@ def set_current_season_id(
     )
 
 
+def get_manager_role_ids(*, guild_id: int, db=None) -> list[int]:
+    doc = get_config_doc(guild_id=guild_id, db=db)
+    if doc is None:
+        return []
+    raw = doc.get("manager_role_ids", [])
+    if not isinstance(raw, list):
+        return []
+    result: list[int] = []
+    for r in raw:
+        try:
+            val = int(r)
+            if val > 0:
+                result.append(val)
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def set_manager_role_ids(
+    *,
+    guild_id: int,
+    role_ids: list[int],
+    updated_at: datetime | None = None,
+    db=None,
+) -> list[int]:
+    col = get_collection(db)
+    ts = updated_at or _utcnow()
+    normalized = sorted({int(r) for r in role_ids if int(r) > 0})
+    col.update_one(
+        {"guild_id": int(guild_id)},
+        {"$set": {"manager_role_ids": normalized, "updated_at": ts}},
+        upsert=True,
+    )
+    return normalized
+
+
+def add_manager_role_id(
+    *,
+    guild_id: int,
+    role_id: int,
+    updated_at: datetime | None = None,
+    db=None,
+) -> list[int]:
+    existing = get_manager_role_ids(guild_id=guild_id, db=db)
+    role_id = int(role_id)
+    if role_id not in existing:
+        existing.append(role_id)
+    return set_manager_role_ids(
+        guild_id=guild_id,
+        role_ids=existing,
+        updated_at=updated_at,
+        db=db,
+    )
+
+
+def remove_manager_role_id(
+    *,
+    guild_id: int,
+    role_id: int,
+    updated_at: datetime | None = None,
+    db=None,
+) -> bool:
+    existing = get_manager_role_ids(guild_id=guild_id, db=db)
+    role_id = int(role_id)
+    if role_id not in existing:
+        return False
+    filtered = [r for r in existing if r != role_id]
+    set_manager_role_ids(
+        guild_id=guild_id,
+        role_ids=filtered,
+        updated_at=updated_at,
+        db=db,
+    )
+    return True
+
+
 def ensure_current_season_id(
     *,
     guild_id: int,
